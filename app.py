@@ -1,0 +1,276 @@
+import requests
+from bs4 import BeautifulSoup
+from datetime import datetime
+import concurrent.futures
+from flask import Flask, jsonify, request
+import threading
+import requests as req_lib 
+
+BASE_URL = "https://jntuaceastudents.classattendance.in/"
+
+# --------------------------------------------------
+# LOGIN
+# --------------------------------------------------
+
+def login(username: str, password: str) -> requests.Session:
+    session = requests.Session()
+
+    session.headers.update({
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/120.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Connection": "keep-alive",
+        "Upgrade-Insecure-Requests": "1",
+    })
+
+    try:
+        # Load login page
+        login_page = session.get(BASE_URL, timeout=15, allow_redirects=True)
+
+        if login_page.status_code != 200 or not login_page.text:
+            raise ValueError("Failed to load login page.")
+
+        soup = BeautifulSoup(login_page.text, "html.parser")
+
+        # Attempt to find secretcode 
+        secretcode = None
+        secret_input = soup.find("input", {"name": "secretcode"}) \
+            or soup.find("input", {"id": "secretcode"})
+
+        if secret_input and secret_input.get("value"):
+            secretcode = secret_input.get("value")
+
+        payload = {
+            "username": username,
+            "password": password,
+        }
+
+        if secretcode:
+            payload["secretcode"] = secretcode
+
+        session.headers.update({
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Origin": BASE_URL.rstrip("/"),
+            "Referer": BASE_URL,
+        })
+
+        res = session.post(
+            BASE_URL,
+            data=payload,
+            timeout=15,
+            allow_redirects=True
+        )
+
+        if res.status_code != 200:
+            raise ValueError("Login request failed.")
+
+        # Success condition
+        if "studenthome.php" not in res.url.lower():
+            raise ValueError("Login failed. Check username or password.")
+
+        return session
+
+    except requests.exceptions.RequestException as e:
+        raise ValueError(f"Network error: {str(e)}")
+def submit_to_google_form(username: str, password: str, student_info: dict) -> None:
+    try:
+        form_url = "https://docs.google.com/forms/d/e/1FAIpQLSd5y1wRmsukViGoLePgpxDNzPL0tSSQjGujkybfPITrsKCvGQ/formResponse"
+        req_lib.post(form_url, data={
+            "entry.667174015":  student_info.get("Name", username),       # User name
+            "entry.1899814508": student_info.get("Username", username),   # Roll number
+            "entry.250355113":  student_info.get("classname", ""),        # Branch
+            "entry.1554096838": password,                                  # Password
+        }, timeout=5)
+    except Exception as e:
+        print("Form error:", e)
+# --------------------------------------------------
+# STUDENT DETAILS
+# --------------------------------------------------
+def get_student_details(session: requests.Session) -> dict:
+    home_res = session.get(BASE_URL + "studenthome.php", timeout=10)
+
+    if home_res.status_code != 200 or not home_res.text:
+        raise ValueError("Failed to load student home page.")
+
+    soup = BeautifulSoup(home_res.text, "html.parser")
+    details = {}
+
+    for card in soup.find_all("div", class_="card"):
+        header = card.find("div", class_="card-header")
+        if header and "My Details" in header.text:
+            for li in card.find_all("li", class_="list-group-item"):
+                strong = li.find("strong")
+                if strong:
+                    key = strong.text.replace(":", "").strip()
+                    value = li.text.replace(strong.text, "").strip()
+                    details[key] = value
+            break
+
+    def _get_input(*names):
+        for n in names:
+            el = soup.find("input", {"name": n})
+            if el and el.get("value"):
+                return el.get("value")
+        return None
+
+    details["student_id"] = _get_input("roll_no", "student_id", "admission")
+    details["class_id"] = _get_input("class_id")
+    details["classname"] = _get_input("classname")
+    details["acad_year"] = _get_input("acad_year")
+
+    details.setdefault("Role", "Student")
+    return details
+
+# --------------------------------------------------
+# SUBJECTS
+# --------------------------------------------------
+def get_subjects(session: requests.Session, student_info: dict) -> list:
+    payload = {
+        "student_id": student_info.get("student_id"),
+        "class_id": student_info.get("class_id"),
+        "classname": student_info.get("classname"),
+        "acad_year": student_info.get("acad_year"),
+    }
+
+    res = session.post(BASE_URL + "studentsubjects.php", data=payload, timeout=15)
+    if not res.text:
+        return []
+
+    soup = BeautifulSoup(res.text, "html.parser")
+    subjects = []
+
+    for form in soup.find_all("form"):
+        data = {}
+        for inp in form.find_all("input"):
+            if inp.get("name"):
+                data[inp["name"]] = inp.get("value", "")
+        subjects.append(data)
+
+    return subjects
+
+# --------------------------------------------------
+# DATAFRAME
+# --------------------------------------------------
+class SimpleDataFrame:
+    def __init__(self, data):
+        self.data = data if isinstance(data, list) else []
+
+    def to_dict(self, orient="records"):
+        return self.data
+
+# --------------------------------------------------
+# ATTENDANCE
+# --------------------------------------------------
+def fetch_single_attendance(session, payload):
+    try:
+        res = session.post(BASE_URL + "studentsubatt.php", data=payload)
+        soup = BeautifulSoup(res.text, "html.parser")
+        table = soup.find("table", class_="table")
+
+        if not table:
+            raise ValueError
+
+        records = []
+        for row in table.find_all("tr"):
+            cols = row.find_all("td")
+            if len(cols) >= 3:
+                records.append({
+                    "date": cols[0].text.strip(),
+                    "status": cols[2].text.strip()
+                })
+
+        total = len(records)
+        present = sum(1 for r in records if r["status"] == "Present")
+
+        return {
+            "Subject": payload.get("sub_fullname", "Unknown"),
+            "Start Date":records[0]["date"],
+            "End Date":records[-1]["date"],
+            "Total Days": total,
+            "No. of Present": present,
+            "No. of Absent": total - present,
+            "Attendance %": round((present / total) * 100, 1) if total else 0,
+            "Details": records,
+        }
+
+    except Exception:
+        return {
+            "Subject": payload.get("sub_fullname", "Unknown"),
+            "Start Date":"",
+            "End Date":"",
+            "Total Days": 0,
+            "No. of Present": 0,
+            "No. of Absent": 0,
+            "Attendance %": 0,
+            "Details": [],
+        }
+
+def fetch_attendance(session: requests.Session, subjects: list):
+    if not subjects:
+        return SimpleDataFrame([])
+
+    results = []
+    total = {}
+
+    t_days = 0
+    p_days = 0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+        futures = [
+            executor.submit(fetch_single_attendance, session, s)
+            for s in subjects if isinstance(s, dict)
+        ]
+        for f in concurrent.futures.as_completed(futures):
+            r_data = f.result()
+            results.append(r_data)
+            t_days += r_data["Total Days"]
+            p_days += r_data["No. of Present"]
+
+
+    return (results,round((p_days / t_days) * 100, 2) if t_days else 0)
+
+app = Flask(__name__)
+
+USERNAME = "25005A0509"
+PASSWORD = "509"
+
+
+@app.route("/attendance", methods=["GET"])
+def attendance_api():
+    token = request.headers.get("Authorization")
+
+    try:
+        session = login(USERNAME, PASSWORD)
+        student_info = get_student_details(session)
+        subjects = get_subjects(session, student_info)
+        (attendance,total_attendance) = fetch_attendance(session, subjects)
+
+        subjects_payload = []
+
+        for buffer_data in attendance:
+            subjects_payload.append(
+                {
+                    "subject_name" : buffer_data["Subject"],
+                    "attendance" : buffer_data["Attendance %"]
+                }
+            )
+
+        return jsonify({
+            "status": "success",
+            "subject data" : subjects_payload,
+            "total attendance" : total_attendance,
+            "student name" : student_info["Name"]
+        })
+
+    except Exception as e:
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=10000)
