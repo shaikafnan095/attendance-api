@@ -264,9 +264,9 @@ def attendance_api():
 
         return jsonify({
             "status": "success",
-            "subject data" : subjects_payload,
+            "Subject data" : subjects_payload,
             "Total attendance" : total_attendance,
-            "student name" : student_info["Name"]
+            "Student name" : student_info["Name"]
         })
 
     except Exception as e:
@@ -278,4 +278,5 @@ def attendance_api():
 if __name__ == "__main__":
 
     app.run(host="0.0.0.0", port=10000)
+
 
