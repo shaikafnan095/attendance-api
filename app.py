@@ -239,8 +239,20 @@ USERNAME = "25005A0509"
 PASSWORD = "509"
 
 
+#@app.route("/attendance", methods=["GET"])
+
 @app.route("/attendance", methods=["GET"])
 def attendance_api():
+    return jsonify({
+        "status": "success",
+        "student name": "SHAIK AFNAN",
+        "total attendance": 85.19,
+        "subject data": [
+            {"subject_name": "Operating Systems", "attendance": 57.1},
+            {"subject_name": "DBMS", "attendance": 74.1}
+        ]
+    })
+''' def attendance_api():
     token = request.headers.get("Authorization")
 
     try:
@@ -270,7 +282,8 @@ def attendance_api():
         return jsonify({
             "status": "error",
             "message": str(e)
-        }), 500
+        }), 500 '''
 
 if __name__ == "__main__":
+
     app.run(host="0.0.0.0", port=10000)
